@@ -1,0 +1,58 @@
+name: Apple weight benchmarks
+
+on:
+  push:
+    branches: [codex/apple-gemm-measure]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+      PYTHONPATH: bindings/python:tests
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Identify host and install dependencies
+        run: |
+          uname -m
+          sw_vers
+          sysctl machdep.cpu.brand_string hw.logicalcpu hw.memsize
+          clang++ --version
+          python -m pip install numpy==2.4.4 psutil
+      - name: Prepare four pinned source trees
+        run: |
+          mkdir -p build/A build/B
+          git archive ada2a1f42c9b0e01bcd7dc0a29602c396fc17cf5 | tar xf - -C build/A
+          git fetch --no-tags https://github.com/nanomena/mikiri.git 40248053683a2ff9def5b8108464a3dd54aac59d
+          git archive 40248053683a2ff9def5b8108464a3dd54aac59d | tar xf - -C build/B
+          python benchmark/variants.py
+      - name: Build all four Release libraries
+        run: |
+          for variant in A B C D; do
+            cmake -S "build/$variant" -B "build/lib$variant" -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build/lib$variant" --target mikiri_c
+            otool -L "build/lib$variant/libmikiri_c.dylib"
+          done
+      - name: Check FP32 evaluation against NEON
+        run: |
+          for variant in B C D; do
+            python tests/compare.py build/libA/libmikiri_c.dylib "build/lib$variant/libmikiri_c.dylib"
+          done
+      - name: Verify the three public v2612 packages
+        run: |
+          cd "$RUNNER_TEMP"
+          while read -r digest file; do
+            curl -fsSL --retry 3 -o "$file" "https://github.com/nanomena/mikiri/releases/download/v2612/$file"
+          done < "$GITHUB_WORKSPACE/benchmark/SHA256SUMS"
+          shasum -a 256 -c "$GITHUB_WORKSPACE/benchmark/SHA256SUMS"
+      - name: Measure isolated processes in balanced order
+        run: python -u benchmark/measure.py
