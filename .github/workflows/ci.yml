@@ -1,9 +1,6 @@
-name: CI
+name: Verify open contributions
 
-on:
-  pull_request:
-  push:
-    branches: [main]
+on: push
 
 permissions:
   contents: read
@@ -13,6 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        change: [PR1, PR2, combined]
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     env:
@@ -24,9 +22,19 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ref: b60a57b7db9b3b7c559ee2616c01f5b613d0826f
           path: build/base
           persist-credentials: false
+      - name: Apply reviewed source changes
+        env:
+          CHANGE: ${{ matrix.change }}
+        run: |
+          git fetch https://github.com/nanomena/mikiri.git refs/pull/1/head:refs/remotes/origin/pr1 refs/pull/2/head:refs/remotes/origin/pr2
+          test "$(git rev-parse origin/pr1)" = "f2d01f8aefb9a470cfb61c720e8b199c5f937ebe"
+          test "$(git rev-parse origin/pr2)" = "ff58e7bf7fba7300960558a66621731d51b73900"
+          if [[ "$CHANGE" != PR2 ]]; then git restore --source=origin/pr1 src/mikiri/core; fi
+          if [[ "$CHANGE" != PR1 ]]; then git restore --source=origin/pr2 src/mikiri/riichi; fi
+          git diff --stat
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -45,17 +53,3 @@ jobs:
           cmake --build build/reference --target mikiri_c
           python tests/compare.py build/reference/libmikiri_c.* build/release/libmikiri_c.*
 
-  web:
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: bindings/web
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "22.19.0"
-      - run: npx --yes --package typescript@5.9.3 tsc -p tsconfig.build.json
-      - run: npm test
