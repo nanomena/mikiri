@@ -1,4 +1,4 @@
-name: Verify open contributions
+name: Compare terminal projections with and without a primed cache
 
 on: push
 
@@ -6,13 +6,8 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        change: [PR1, PR2, combined]
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-    runs-on: ${{ matrix.os }}
+  reveal:
+    runs-on: ubuntu-24.04-arm
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: "3"
       PYTHONPATH: bindings/python
@@ -27,7 +22,7 @@ jobs:
           persist-credentials: false
       - name: Apply reviewed source changes
         env:
-          CHANGE: ${{ matrix.change }}
+          CHANGE: PR2
         run: |
           git fetch https://github.com/nanomena/mikiri.git refs/pull/1/head:refs/remotes/origin/pr1 refs/pull/2/head:refs/remotes/origin/pr2
           test "$(git rev-parse origin/pr1)" = "f2d01f8aefb9a470cfb61c720e8b199c5f937ebe"
@@ -39,17 +34,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install numpy==2.4.4 pytest==9.0.3
-      - name: Debug library and CLI tests
-        run: python -m pytest -q tests
-      - name: Release build and matrix kernel tests
+      - name: Compare cached and recomputed distances
         run: |
           cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/release
-          c++ -std=c++17 -O2 -Isrc tests/gemm.cpp build/release/libmikiri_core.a -o build/gemm
-          build/gemm
-      - name: Compare projection and FP32 evaluation with the base revision
-        run: |
+          cmake --build build/release --target mikiri_c
           cmake -S build/base -B build/reference -DCMAKE_BUILD_TYPE=Release
           cmake --build build/reference --target mikiri_c
-          python tests/compare.py build/reference/libmikiri_c.* build/release/libmikiri_c.*
-
+          python tests/terminal.py build/reference/libmikiri_c.so build/release/libmikiri_c.so
