@@ -54,5 +54,7 @@ jobs:
             curl -fsSL --retry 3 -o "$file" "https://github.com/nanomena/mikiri/releases/download/v2612/$file"
           done < "$GITHUB_WORKSPACE/benchmark/SHA256SUMS"
           shasum -a 256 -c "$GITHUB_WORKSPACE/benchmark/SHA256SUMS"
-      - name: Measure isolated processes in balanced order
-        run: python -u benchmark/measure.py
+      - name: Diagnose retained memory after warm-up
+        run: |
+          clang++ -std=c++17 -dynamiclib benchmark/memory.cpp -o build/memory.dylib
+          python -u benchmark/memory.py
