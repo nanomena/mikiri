@@ -94,6 +94,77 @@ inline void softmax_inplace(float* x, int32_t len) {
     for (int32_t i = 0; i < len; ++i) x[i] *= inv;
 }
 
+// Read adjacent keys together without changing the dimension order of any dot product.
+void transpose_keys(const float* keys, size_t stride, size_t count, int dim, float* dst) {
+    for (size_t i = 0; i < count; ++i) {
+        for (int d = 0; d < dim; ++d) dst[d * count + i] = keys[i * stride + d];
+    }
+}
+
+constexpr int score_block = 16;
+
+void transposed_scores(const float* query, const float* keys, size_t stride, int count, int dim,
+                       float scale, float* scores) {
+    // Both spatial profiles have at least one full block. Shorter temporal windows use temporal_scores.
+    // Overlap the last block to stay inside the visible window.
+    for (int j = 0;; j = std::min(j + score_block, count - score_block)) {
+        float dots[score_block] = {};
+#if defined(__GNUC__) && __GNUC__ >= 14 && !defined(__FP_FAST_FMAF)
+        // Vectorize across keys. On FMA targets this can change rounding.
+#pragma GCC novector
+#endif
+        for (int d = 0; d < dim; ++d) {
+            const float* row = keys + d * stride + j;
+#if defined(__GNUC__) && __GNUC__ >= 14 && !defined(__FP_FAST_FMAF)
+            // Full unrolling can leave GCC with 16 scalar accumulators.
+#pragma GCC unroll 4
+#endif
+            for (int i = 0; i < score_block; ++i) dots[i] += query[d] * row[i];
+        }
+        for (int i = 0; i < score_block; ++i) scores[j + i] = dots[i] * scale;
+        if (j + score_block == count) break;
+    }
+}
+
+template<int Width>
+void attention_value_block(const float* scores, const float* values, int stride, int count, float* out) {
+    float sums[Width] = {};
+#if defined(__GNUC__) && __GNUC__ >= 14
+    // Vectorize across values to preserve the multiply-add order for each sum.
+#pragma GCC novector
+#endif
+    for (int i = 0; i < count; ++i) {
+        const float* v = values + static_cast<size_t>(i) * stride;
+        for (int j = 0; j < Width; ++j) sums[j] += scores[i] * v[j];
+    }
+    std::memcpy(out, sums, sizeof(sums));
+}
+
+void attention_values(const float* scores, const float* values, int stride, int count, int dim, float* out) {
+    int d = 0;
+    for (; d <= dim - 32; d += 32) attention_value_block<32>(scores, values + d, stride, count, out + d);
+    for (; d <= dim - 4; d += 4) attention_value_block<4>(scores, values + d, stride, count, out + d);
+    for (; d < dim; ++d) attention_value_block<1>(scores, values + d, stride, count, out + d);
+}
+
+void spatial_attention(int frames, int keys, int heads, int dim, float scale, const float* q,
+                       const float* k, const float* v, int stride, float* out, Workspace& ws) {
+    ws.head_buf.resize(static_cast<size_t>(keys) * dim);
+    for (int bt = 0; bt < frames; ++bt) {
+        for (int h = 0; h < heads; ++h) {
+            const size_t offset = static_cast<size_t>(bt) * keys * stride + static_cast<size_t>(h) * dim;
+            transpose_keys(k + offset, stride, keys, dim, ws.head_buf.data());
+            for (int i = 0; i < keys; ++i) {
+                const float* query = q + offset + static_cast<size_t>(i) * stride;
+                transposed_scores(query, ws.head_buf.data(), keys, keys, dim, scale, ws.scores.data());
+                softmax_inplace(ws.scores.data(), keys);
+                float* dst = out + ((static_cast<size_t>(bt) * keys + i) * heads + h) * dim;
+                attention_values(ws.scores.data(), v + offset, stride, keys, dim, dst);
+            }
+        }
+    }
+}
+
 inline void embed_tokens(
     const TensorView& cell_table,
     const TensorView& key_table,
@@ -332,6 +403,10 @@ void MikiriRunner::temporal_attention(
     for (int32_t b = 0; b < B; ++b) {
         const RingHistory& ring = *rings[b];
         const int32_t previous = ring.valid_length();
+        const size_t span = static_cast<size_t>(previous) + T;
+        // Amortize the transpose across queries in a chunk.
+        const bool transpose = T >= 8 && span >= score_block && as.window >= score_block;
+        if (transpose) ws.head_buf.resize(span * dim);
         for (int32_t k = 0; k < as.keys; ++k) {
             for (int32_t m = 0; m < as.temporal_kv_heads; ++m) {
                 // Expand each stream once in chronological order. Query t sees only
@@ -345,23 +420,27 @@ void MikiriRunner::temporal_attention(
                 for (int32_t t = 0; t < T; ++t) {
                     const size_t row = (static_cast<size_t>(b) * T + t) * as.keys + k;
                     const size_t src = row * kv_stride + static_cast<size_t>(m) * dim;
-                    const size_t end = static_cast<size_t>(previous) + t + 1;
-                    const size_t dst = (end - 1) * dim;
+                    const size_t dst = (static_cast<size_t>(previous) + t) * dim;
                     std::memcpy(ws.temp_k.data() + dst, keys + src, dim * sizeof(float));
                     std::memcpy(ws.temp_v.data() + dst, values + src, dim * sizeof(float));
+                }
+                if (transpose) transpose_keys(ws.temp_k.data(), dim, span, dim, ws.head_buf.data());
+                for (int32_t t = 0; t < T; ++t) {
+                    const size_t row = (static_cast<size_t>(b) * T + t) * as.keys + k;
+                    const size_t end = static_cast<size_t>(previous) + t + 1;
                     const int32_t length = static_cast<int32_t>(std::min<size_t>(end, as.window));
                     const size_t begin = (end - length) * dim;
                     for (int32_t h = m * group; h < (m + 1) * group; ++h) {
                         const float* q = queries + row * query_stride + static_cast<size_t>(h) * dim;
-                        temporal_scores(q, ws.temp_k.data() + begin, length, dim, scale, ws.scores.data());
+                        if (transpose && length >= score_block) {
+                            transposed_scores(q, ws.head_buf.data() + (end - length), span, length,
+                                              dim, scale, ws.scores.data());
+                        } else {
+                            temporal_scores(q, ws.temp_k.data() + begin, length, dim, scale, ws.scores.data());
+                        }
                         softmax_inplace(ws.scores.data(), length);
                         float* out = output + row * as.temporal_q_dim() + static_cast<size_t>(h) * dim;
-                        std::memset(out, 0, dim * sizeof(float));
-                        for (int32_t j = 0; j < length; ++j) {
-                            const float w = ws.scores[j];
-                            const float* v = ws.temp_v.data() + begin + static_cast<size_t>(j) * dim;
-                            for (int32_t d = 0; d < dim; ++d) out[d] += w * v[d];
-                        }
+                        attention_values(ws.scores.data(), ws.temp_v.data() + begin, dim, length, dim, out);
                     }
                 }
             }
@@ -502,29 +581,9 @@ void MikiriRunner::run_batch_impl(
             }
         }
 
-        for (int32_t bt = 0; bt < frames_total; ++bt) {
-            const float* frame_qkv = ws.qkv_buf.data() + static_cast<size_t>(bt) * K * s_qkv_dim;
-            float* frame_out = ws.attn_out.data() + static_cast<size_t>(bt) * K * s_dim;
-            for (int32_t h = 0; h < s_heads; ++h) {
-                for (int32_t qk = 0; qk < K; ++qk) {
-                    const float* qv = frame_qkv + static_cast<size_t>(qk) * s_qkv_dim + static_cast<size_t>(h) * s_hd;
-                    for (int32_t kk = 0; kk < K; ++kk) {
-                        const float* kv = frame_qkv + static_cast<size_t>(kk) * s_qkv_dim + s_dim + static_cast<size_t>(h) * s_hd;
-                        float dot = 0.0f;
-                        for (int32_t d = 0; d < s_hd; ++d) dot += qv[d] * kv[d];
-                        ws.scores[static_cast<size_t>(kk)] = dot * s_scale;
-                    }
-                    softmax_inplace(ws.scores.data(), K);
-                    float* ov = frame_out + static_cast<size_t>(qk) * s_dim + static_cast<size_t>(h) * s_hd;
-                    std::memset(ov, 0, static_cast<size_t>(s_hd) * sizeof(float));
-                    for (int32_t kk = 0; kk < K; ++kk) {
-                        const float w = ws.scores[static_cast<size_t>(kk)];
-                        const float* vv = frame_qkv + static_cast<size_t>(kk) * s_qkv_dim + 2 * s_dim + static_cast<size_t>(h) * s_hd;
-                        for (int32_t d = 0; d < s_hd; ++d) ov[d] += w * vv[d];
-                    }
-                }
-            }
-        }
+        const float* q = ws.qkv_buf.data();
+        spatial_attention(frames_total, K, s_heads, s_hd, s_scale, q, q + s_dim, q + 2 * s_dim,
+                          s_qkv_dim, ws.attn_out.data(), ws);
 
         linear_f32(total_rows, D, s_dim, ws.attn_out.data(), out_w, nullptr, ws.rows.data(), true);
     };
@@ -797,31 +856,9 @@ void MikiriRunner::run_outcome_decoder(
                 }
             }
         }
-        for (int32_t bt = 0; bt < frames_total; ++bt) {
-            const float* fq = ws.out_q.data() + static_cast<size_t>(bt) * K * s_dim;
-            const float* fk = ws.tap_spatial_k.data() + s_layer_base + static_cast<size_t>(bt) * K * s_dim;
-            const float* fv = ws.tap_spatial_v.data() + s_layer_base + static_cast<size_t>(bt) * K * s_dim;
-            float* fo = ws.out_attn.data() + static_cast<size_t>(bt) * K * s_dim;
-            for (int32_t h = 0; h < s_heads; ++h) {
-                for (int32_t qk = 0; qk < K; ++qk) {
-                    const float* qv = fq + static_cast<size_t>(qk) * s_dim + static_cast<size_t>(h) * s_hd;
-                    for (int32_t kk = 0; kk < K; ++kk) {
-                        const float* kv = fk + static_cast<size_t>(kk) * s_dim + static_cast<size_t>(h) * s_hd;
-                        float dot = 0.0f;
-                        for (int32_t d = 0; d < s_hd; ++d) dot += qv[d] * kv[d];
-                        ws.scores[static_cast<size_t>(kk)] = dot * s_scale;
-                    }
-                    softmax_inplace(ws.scores.data(), K);
-                    float* ov = fo + static_cast<size_t>(qk) * s_dim + static_cast<size_t>(h) * s_hd;
-                    std::memset(ov, 0, static_cast<size_t>(s_hd) * sizeof(float));
-                    for (int32_t kk = 0; kk < K; ++kk) {
-                        const float w = ws.scores[static_cast<size_t>(kk)];
-                        const float* vv = fv + static_cast<size_t>(kk) * s_dim + static_cast<size_t>(h) * s_hd;
-                        for (int32_t d = 0; d < s_hd; ++d) ov[d] += w * vv[d];
-                    }
-                }
-            }
-        }
+        spatial_attention(frames_total, K, s_heads, s_hd, s_scale, ws.out_q.data(),
+                          ws.tap_spatial_k.data() + s_layer_base, ws.tap_spatial_v.data() + s_layer_base,
+                          s_dim, ws.out_attn.data(), ws);
         linear_f32(total_rows, D_o, s_dim, ws.out_attn.data(), blk.spatial_output, nullptr, ws.out_rows.data(), true);
 
         // --- Decoder FFN (SwiGLU or ReLU^2) ---

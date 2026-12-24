@@ -189,9 +189,11 @@ def test_decoder_requires_state_heads(lib, field):
         lib.load_bytes(damaged)
 
 
-@pytest.mark.parametrize("players,dtype", [(3, "bf16"), (4, "bf16"), (4, "fp32")])
-def test_chunk_across_wrapped_history_matches_single_steps(lib, players, dtype):
-    model = lib.load_bytes(package(manifest(players, matrix_dtype = dtype, outcome = True)))
+@pytest.mark.parametrize("players,dtype,window", [(3, "bf16", 4), (4, "bf16", 4), (4, "fp32", 4), (4, "bf16", 17)])
+def test_chunk_across_wrapped_history_matches_single_steps(lib, players, dtype, window):
+    profile = manifest(players, matrix_dtype = dtype, outcome = True)
+    profile["actor"]["window"] = window
+    model = lib.load_bytes(package(profile))
     info = model.info
     prefix = info.window + 1
     cells = np.full((prefix + 8, info.keys, info.slots), -1, dtype = np.int16)

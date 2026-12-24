@@ -11,9 +11,7 @@ using namespace mikiri;
 int main() {
     int cases = 0;
     double worst = 0;
-    for (int m : {1, 2, 3, 4, 5, 7, 8, 13})
-    for (int n : {1, 3, 4, 5, 39, 64})
-    for (int k : {1, 3, 4, 7, 8, 64, 257, 512}) {
+    auto check = [&](int m, int n, int k) {
         std::vector<float> a(m * k), b(n * k), bias(n);
         std::vector<uint16_t> packed(n * k);
         for (int i = 0; i < m * k; ++i) a[i] = ((i * 17) % 101 - 50) / 51.f;
@@ -51,11 +49,22 @@ int main() {
                     std::cerr << "M/N/K " << m << "/" << n << "/" << k << " bf16=" << bf16
                               << " bias=" << biased << " add=" << add << " at " << i << "," << j
                               << " expected " << expected << " got " << c[i * n + j] << "\n";
-                    return 1;
+                    return false;
                 }
                 worst = std::max(worst, error);
             }
         }
-    }
+        return true;
+    };
+
+    for (int m : {1, 2, 3, 4, 5, 7, 8, 13})
+    for (int n : {1, 3, 4, 5, 39, 64})
+    for (int k : {1, 3, 4, 7, 8, 64, 257, 512})
+        if (!check(m, n, k)) return 1;
+
+    // Cross the row block boundary and leave a partial AVX2 panel.
+    for (int k : {512, 768})
+        if (!check(137, 20, k)) return 1;
+
     std::cout << cases << " matrix cases, max scaled error " << worst << "\n";
 }
